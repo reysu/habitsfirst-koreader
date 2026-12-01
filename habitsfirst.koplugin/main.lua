@@ -107,13 +107,18 @@ function HabitsFirst:init()
         self.settings:flush()
     end
     UIManager:scheduleIn(15, function()
+        -- Ask for the marker before the pop-up: the phone may have claimed
+        -- the code while this reader was asleep (report #57, 2026-12-02).
+        if self:needsPairing() then pcall(self.checkMarker, self) end
         if self:needsPairing() then self:offerPairing(true) end
         self:autoSync()
     end)
 end
 
--- Paired = the app claimed our row (it deletes the row on claim). Until
--- then we keep a live code posted. "paired" survives restarts. Tokens we
+-- Paired = an app has written its marker row under our token
+-- (fetchRollover), or, for apps that write none, claimed our pairing row
+-- (it deletes the row on claim; checkPaired). Until then we keep a live
+-- code posted. "paired" survives restarts. Tokens we
 -- did not mint never pair: whoever wrote them already has them.
 function HabitsFirst:needsPairing()
     if not self.settings:readSetting("minted") then return false end
@@ -145,7 +150,8 @@ function HabitsFirst:offerPairing(popup)
 end
 
 -- The app deletes the claimed row; a row missing well before its 15 min
--- TTL therefore means "paired". Called after each sync.
+-- TTL therefore means "paired". Called after each sync. The fallback for
+-- apps that do not write the marker row.
 function HabitsFirst:checkPaired()
     if not self:needsPairing() then return end
     local code = self.settings:readSetting("pair_code")
@@ -168,6 +174,14 @@ function HabitsFirst:checkPaired()
         self.settings:saveSetting("paired", true)
         self.settings:flush()
         logger.info("habitsfirst: paired")
+    end
+end
+
+-- One marker look-up outside a sync; fetchRollover notes the pairing.
+function HabitsFirst:checkMarker()
+    local token = self.settings:readSetting("token") or ""
+    if token:sub(1, 3) == "hf_" and NetworkMgr:isConnected() then
+        self:fetchRollover(token)
     end
 end
 
@@ -480,6 +494,16 @@ function HabitsFirst:fetchRollover(token)
         ["x-hf-token"] = token,
     })
     if not body then return nil end
+    -- Only an app holding this token writes the marker, so a row means
+    -- paired, however late we look: the window in checkPaired missed readers
+    -- asleep or offline after the claim, and every book opened popped up a
+    -- new code (report #57, 2026-12-02). Unpair mints a new token, which has
+    -- no marker until an app claims it; the old token's row is never asked for.
+    if self:needsPairing() and body:match('^%s*%[%s*{%s*"meta"') then
+        self.settings:saveSetting("paired", true)
+        self.settings:flush()
+        logger.info("habitsfirst: paired (marker)")
+    end
     local n = tonumber(body:match('"rollover"%s*:%s*(%d+)'))
     if n and n >= 0 and n <= 23 then return n end
     return 0
